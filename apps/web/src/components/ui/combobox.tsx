@@ -4,10 +4,14 @@
  * 轻量零依赖实现：input 输入即过滤 + 键盘导航（↑/↓/Enter/Escape/Home/End）。
  * ARIA：combobox → listbox → option（aria-selected / aria-activedescendant）。
  * 受控：value（选中项 value）/ onValueChange；search 可选受控（外部过滤时传 options 已过滤）。
+ *
+ * 弹出层使用 portal + fixed 定位渲染到 document.body：避免被表格 overflow-x-auto /
+ * 对话框 overflow 等祖先裁剪（物料选择下拉被盖住、需滚动才能看到的问题）。
  */
 'use client';
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { CONTROL_CLASS } from '@/components/design-system';
 import { Icon } from './icon';
 
@@ -42,6 +46,25 @@ const SIZE_CLASS: Record<'sm' | 'md', string> = {
   md: 'h-10 pl-3 pr-9 text-sm',
 };
 
+/** 弹出层最大高度（约 12 行，尽量铺满可用空间） */
+const LIST_MAX_HEIGHT = 480;
+/** 弹出层与触发器的间距（对齐原 mt-1） */
+const LIST_GAP = 4;
+/** 弹出层距视口边缘的留白 */
+const LIST_VIEWPORT_MARGIN = 12;
+/** 弹出层 z-index（置于 dialog/drawer z-50 之上，确保在弹层内也可见） */
+const LIST_Z_INDEX = 9999;
+
+interface ListboxPosition {
+  left: number;
+  width: number;
+  /** placement = bottom 时的 top（固定定位） */
+  top: number | null;
+  /** placement = top 时的 bottom（固定定位，向上展开） */
+  bottom: number | null;
+  maxHeight: number;
+}
+
 export function Combobox({
   options,
   value,
@@ -64,6 +87,8 @@ export function Combobox({
   const listboxId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listboxRef = useRef<HTMLUListElement>(null);
+  const [listboxPos, setListboxPos] = useState<ListboxPosition | null>(null);
 
   const selected = useMemo(
     () => options.find((o) => o.value === value) ?? null,
@@ -78,13 +103,52 @@ export function Combobox({
 
   useEffect(() => setActiveIndex(0), [filtered.length]);
 
-  // 点击外部关闭
+  // 计算弹出层位置（脱离 overflow 裁剪：portal + fixed 定位）
+  const updateListboxPos = useCallback(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const viewportH = window.innerHeight;
+    const spaceBelow = viewportH - rect.bottom;
+    // 向空间更大的一侧展开（下方不足时向上翻转），尽量铺满可用空间
+    const placeBelow = spaceBelow >= rect.top;
+    const available = placeBelow ? spaceBelow : rect.top;
+    const maxHeight = Math.max(
+      0,
+      Math.min(LIST_MAX_HEIGHT, available - LIST_GAP - LIST_VIEWPORT_MARGIN),
+    );
+    setListboxPos({
+      left: rect.left,
+      width: rect.width,
+      top: placeBelow ? rect.bottom + LIST_GAP : null,
+      bottom: placeBelow ? null : viewportH - rect.top + LIST_GAP,
+      maxHeight,
+    });
+  }, []);
+
+  // 打开时计算位置；随窗口滚动/缩放重算（捕获 overflow 容器滚动），关闭时清空
+  useEffect(() => {
+    if (!open) {
+      setListboxPos(null);
+      return;
+    }
+    updateListboxPos();
+    window.addEventListener('resize', updateListboxPos);
+    window.addEventListener('scroll', updateListboxPos, true);
+    return () => {
+      window.removeEventListener('resize', updateListboxPos);
+      window.removeEventListener('scroll', updateListboxPos, true);
+    };
+  }, [open, updateListboxPos]);
+
+  // 点击外部关闭（弹出层已 portal 到 body，需同时排除 root 与 listbox）
   useEffect(() => {
     if (!open) return;
     const onDocClick = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+      const target = e.target as Node;
+      const inRoot = rootRef.current?.contains(target) ?? false;
+      const inListbox = listboxRef.current?.contains(target) ?? false;
+      if (!inRoot && !inListbox) setOpen(false);
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
@@ -146,6 +210,59 @@ export function Combobox({
 
   const activeId = open && filtered[activeIndex] ? listboxId + '-opt-' + activeIndex : undefined;
 
+  const listbox = open && listboxPos ? (
+    <ul
+      ref={listboxRef}
+      id={listboxId}
+      role="listbox"
+      style={{
+        position: 'fixed',
+        left: listboxPos.left,
+        width: listboxPos.width,
+        ...(listboxPos.top !== null
+          ? { top: listboxPos.top }
+          : { bottom: listboxPos.bottom ?? 0 }),
+        maxHeight: listboxPos.maxHeight,
+        zIndex: LIST_Z_INDEX,
+      }}
+      className="animate-dropdown-in border-border bg-surface shadow-elevation-md overflow-auto rounded-md border py-1"
+    >
+      {filtered.length === 0 ? (
+        <li className="text-ink-muted px-3 py-2 text-sm">{emptyText}</li>
+      ) : (
+        filtered.map((opt, i) => {
+          const isActive = i === activeIndex;
+          const isSelected = opt.value === value;
+          return (
+            <li
+              key={opt.value}
+              id={listboxId + '-opt-' + i}
+              role="option"
+              aria-selected={isSelected}
+              onMouseEnter={() => setActiveIndex(i)}
+              onClick={() => selectOption(opt)}
+              className={[
+                'flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-sm transition-colors duration-100',
+                isActive ? 'bg-brand-50 text-brand-700' : 'text-ink-primary',
+              ]
+                .filter(Boolean)
+                .join(' ')}
+            >
+              <span className="truncate">{opt.label}</span>
+              {isSelected ? (
+                <span className="text-brand-600 shrink-0">
+                  <Icon name="check" size={14} />
+                </span>
+              ) : opt.hint ? (
+                <span className="text-ink-muted shrink-0 text-xs">{opt.hint}</span>
+              ) : null}
+            </li>
+          );
+        })
+      )}
+    </ul>
+  ) : null;
+
   return (
     <div ref={rootRef} className={['relative', className].filter(Boolean).join(' ')}>
       <div className="relative">
@@ -197,47 +314,7 @@ export function Combobox({
         </span>
       </div>
 
-      {open ? (
-        <ul
-          id={listboxId}
-          role="listbox"
-          className="animate-dropdown-in border-border bg-surface shadow-elevation-md absolute z-30 mt-1 max-h-64 w-full overflow-auto rounded-md border py-1"
-        >
-          {filtered.length === 0 ? (
-            <li className="text-ink-muted px-3 py-2 text-sm">{emptyText}</li>
-          ) : (
-            filtered.map((opt, i) => {
-              const isActive = i === activeIndex;
-              const isSelected = opt.value === value;
-              return (
-                <li
-                  key={opt.value}
-                  id={listboxId + '-opt-' + i}
-                  role="option"
-                  aria-selected={isSelected}
-                  onMouseEnter={() => setActiveIndex(i)}
-                  onClick={() => selectOption(opt)}
-                  className={[
-                    'flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-sm transition-colors duration-100',
-                    isActive ? 'bg-brand-50 text-brand-700' : 'text-ink-primary',
-                  ]
-                    .filter(Boolean)
-                    .join(' ')}
-                >
-                  <span className="truncate">{opt.label}</span>
-                  {isSelected ? (
-                    <span className="text-brand-600 shrink-0">
-                      <Icon name="check" size={14} />
-                    </span>
-                  ) : opt.hint ? (
-                    <span className="text-ink-muted shrink-0 text-xs">{opt.hint}</span>
-                  ) : null}
-                </li>
-              );
-            })
-          )}
-        </ul>
-      ) : null}
+      {listbox ? createPortal(listbox, document.body) : null}
     </div>
   );
 }
