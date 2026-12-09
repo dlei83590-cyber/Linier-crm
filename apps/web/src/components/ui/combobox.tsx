@@ -46,10 +46,12 @@ const SIZE_CLASS: Record<'sm' | 'md', string> = {
   md: 'h-10 pl-3 pr-9 text-sm',
 };
 
-/** 弹出层最大高度（对齐原 max-h-64） */
-const LIST_MAX_HEIGHT = 256;
+/** 弹出层最大高度（约 12 行，尽量铺满可用空间） */
+const LIST_MAX_HEIGHT = 480;
 /** 弹出层与触发器的间距（对齐原 mt-1） */
 const LIST_GAP = 4;
+/** 弹出层距视口边缘的留白 */
+const LIST_VIEWPORT_MARGIN = 12;
 /** 弹出层 z-index（置于 dialog/drawer z-50 之上，确保在弹层内也可见） */
 const LIST_Z_INDEX = 9999;
 
@@ -108,10 +110,12 @@ export function Combobox({
     const rect = el.getBoundingClientRect();
     const viewportH = window.innerHeight;
     const spaceBelow = viewportH - rect.bottom;
-    const placeBelow = spaceBelow >= LIST_MAX_HEIGHT + LIST_GAP;
+    // 向空间更大的一侧展开（下方不足时向上翻转），尽量铺满可用空间
+    const placeBelow = spaceBelow >= rect.top;
+    const available = placeBelow ? spaceBelow : rect.top;
     const maxHeight = Math.max(
       0,
-      Math.min(LIST_MAX_HEIGHT, (placeBelow ? spaceBelow : rect.top) - LIST_GAP - 8),
+      Math.min(LIST_MAX_HEIGHT, available - LIST_GAP - LIST_VIEWPORT_MARGIN),
     );
     setListboxPos({
       left: rect.left,
